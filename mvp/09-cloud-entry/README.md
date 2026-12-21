@@ -88,6 +88,22 @@ Claude·ChatGPT·Codex의 커넥터 인증 요구사항과 MCP 2026-07-28 인가
 
 5. 실행: `docker compose up -d`. MCP 주소는 `https://mcp.example.com/mcp`입니다.
 
+### 베타 테스터 관리 (D6-60)
+
+초대한 사람에게만 계정을 주는 베타로 운영합니다. 사람마다 계정을 따로 만들고, 공용 계정은 쓰지 않습니다(오염 표시가 사용자 단위라 한 사람의 응답이 모두의 외부 전송을 막음).
+
+- 추가·비밀번호 재설정 (서버의 `deploy/` 폴더에서, 비밀번호를 두 번 입력):
+
+  ```bash
+  sudo docker run --rm -it --user "$(id -u):$(id -g)" -v "$PWD/config:/config" \
+    --entrypoint python deploy-gateway -m cloud_entry.admin add-user --users /config/users.json <아이디>
+  ```
+
+- 빼기: 같은 명령에서 `add-user` 대신 `remove-user`
+- 재시작 필요 없음: 게이트웨이가 `users.json`이 바뀌면 다시 읽습니다. 파일이 깨지면 고칠 때까지 아무도 로그인하지 못합니다(닫힘).
+- 뺀 사람: 로그인과 토큰 갱신이 바로 거부되고, 이미 받은 접근 토큰은 길어야 1시간 뒤 끝납니다.
+- 비밀번호는 메신저 기록에 남지 않는 방법으로 따로 전달합니다. 테스터는 안내문([BETA_TESTER_GUIDE.md](BETA_TESTER_GUIDE.md))대로 claude.ai 커스텀 커넥터로 연결합니다.
+
 ### 로컬 Docker 데모 (D6-57)
 
 [deploy/demo/](deploy/demo/)는 포트폴리오용 시연입니다. 실제 배포에 쓰지 않습니다(포트는 127.0.0.1에만 열리고, 데모 비밀번호가 평문으로 들어 있습니다).

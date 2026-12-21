@@ -52,6 +52,7 @@ _MAX_REDIRECT_URIS = 10
 _MAX_CIMD_BYTES = 64_000
 # Claude, ChatGPT and Codex publish their Client ID Metadata Documents on these hosts.
 CIMD_HOSTS = frozenset({"claude.ai", "claude.com", "chatgpt.com"})
+CIMD_USER_AGENT = "mcp-guard-oauth/0.1"
 
 
 @dataclass(frozen=True)
@@ -94,8 +95,13 @@ class OAuthSettings:
 class UserDirectory:
     """Users who may sign in, with PBKDF2-SHA256 password hashes."""
 
-    def __init__(self, users: dict[str, dict[str, object]]) -> None:
-        self._users = users
+    def __init__(self, users: dict[str, dict[str, object]], path: Path | None = None) -> None:
+        self._path = path
+        self._stamp = _file_stamp(path) if path is not None else None
+        self._reload_lock = threading.Lock()
+        self._set(users)
+
+    def _set(self, users: dict[str, dict[str, object]]) -> None:
         # Verify a dummy hash with the same cost for unknown users, so response
         # time does not reveal which names exist.
         costs = [
@@ -103,20 +109,34 @@ class UserDirectory:
         ]
         iterations = max((c for c in costs if isinstance(c, int)), default=600_000)
         self._dummy = hash_password(secrets.token_hex(16), iterations=iterations)
+        self._users = users
 
     @classmethod
     def from_path(cls, path: str | Path) -> "UserDirectory":
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-        users = payload.get("users")
-        if not isinstance(users, dict):
-            raise ValueError("users file must contain a 'users' object")
-        return cls(users)
+        """Users from a file that is read again when it changes (no restart to add or remove)."""
+        return cls(_read_users(Path(path)), Path(path))
+
+    def _current(self) -> dict[str, dict[str, object]]:
+        if self._path is not None:
+            stamp = _file_stamp(self._path)
+            if stamp != self._stamp:
+                with self._reload_lock:
+                    if stamp != self._stamp:
+                        try:
+                            self._set(_read_users(self._path))
+                        except (OSError, ValueError):
+                            # A half-written or broken file: nobody new gets in, and
+                            # nobody removed stays in (fail closed until it is fixed).
+                            self._set({})
+                        self._stamp = stamp
+        return self._users
 
     def __contains__(self, username: object) -> bool:
-        return isinstance(self._users.get(username), dict) if isinstance(username, str) else False
+        users = self._current()
+        return isinstance(users.get(username), dict) if isinstance(username, str) else False
 
     def verify(self, username: str, password: str) -> bool:
-        record = self._users.get(username)
+        record = self._current().get(username)
         valid = isinstance(record, dict)
         record = record if valid else self._dummy
         try:
@@ -127,6 +147,22 @@ class UserDirectory:
             return False
         actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
         return hmac.compare_digest(actual, expected) and valid
+
+
+def _read_users(path: Path) -> dict[str, dict[str, object]]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    users = payload.get("users") if isinstance(payload, dict) else None
+    if not isinstance(users, dict):
+        raise ValueError("users file must contain a 'users' object")
+    return users
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_size
 
 
 def hash_password(password: str, iterations: int = 600_000) -> dict[str, object]:
@@ -669,6 +705,10 @@ label{{display:block;margin-top:12px}}input{{width:100%;padding:8px}}.err{{color
         if (record is None or record["client_id"] != form.get("client_id")
                 or int(record["expires"]) <= int(self._clock().timestamp())):
             return _error(400, "invalid_grant", "refresh token is invalid or expired")
+        if str(record["subject"]) not in self._users:
+            # A removed user keeps no access past the current access token (at most
+            # access_token_seconds); the refresh token was already consumed above.
+            return _error(400, "invalid_grant", "user is no longer allowed to sign in")
         return self._issue(str(record["subject"]), str(record["client_id"]))
 
     def _issue(self, subject: str, client_id: str) -> OAuthResponse:
@@ -802,7 +842,10 @@ def _fetch_https_document(url: str) -> tuple[bytes, str]:
             raise ValueError("client metadata documents must not redirect")
 
     opener = urllib.request.build_opener(NoRedirect())
-    request = urllib.request.Request(url, headers={"accept": "application/json"})
+    # Name the client: claude.ai answers Python's default User-Agent with a Cloudflare
+    # 403, so CIMD sign-in failed (checked from the deployed gateway, 2026-11-10).
+    request = urllib.request.Request(url, headers={"accept": "application/json",
+                                                   "user-agent": CIMD_USER_AGENT})
     with opener.open(request, timeout=5) as response:
         raw = response.read(_MAX_CIMD_BYTES + 1)
         if len(raw) > _MAX_CIMD_BYTES:

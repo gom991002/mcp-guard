@@ -16,7 +16,7 @@ MVP 열 번째 작업 구역입니다. 사용자 컴퓨터에서 도는 로컬(s
 | 1단계 | [STAGE1.md](STAGE1.md) · [src/mcp_guard/stage1.py](../../src/mcp_guard/stage1.py) | 로컬 서버 시작 전에 Registry·패키지 해시 또는 Docker 서명 검증 경로를 검사합니다. 개인 서버는 명시적으로 고정한 로컬 파일 경로를 사용합니다 |
 | 1단계 의존성 | `deps` 명령 · [src/mcp_guard/dependencies.py](../../src/mcp_guard/dependencies.py) | npm·PyPI 설치 폴더의 모든 패키지를 공개 배포 파일과 비교하고, OSV 악성 기록·새 릴리스·비슷한 이름·설치 스크립트를 확인해 잠금 파일을 만듭니다(D6-31). 래퍼는 고정된 잠금 파일이 없으면 시작하지 않습니다 |
 | 1단계 B | [local_entry/code_scan.py](local_entry/code_scan.py) · `scan` 명령 | 1단계가 고정한 코드(npm·PyPI 설치 폴더, `local`의 고정 파일)를 Semgrep으로 검사합니다(D6-30). 결과는 B 신호라 사람이 수락할 때까지 시작을 보류(`review`)할 뿐 차단하지 않습니다. 기본으로 켜져 있어 래퍼가 보고서를 요구합니다(`code_scan.enabled: false`로 끔) |
-| L3 | [local_entry/client_config.py](local_entry/client_config.py) `rewrap` | 설정 파일을 감시해 guard 항목이 풀리면 다시 감쌉니다. 같은 명령을 다른 이름으로 등록한 우회 사본도 감싸고, guard를 선택한 원격 서버를 직접 연결한 항목은 지웁니다 |
+| L3 | [local_entry/client_config.py](local_entry/client_config.py) `rewrap` | 설정 파일을 감시해 guard 항목이 풀리면 다시 감쌉니다. 같은 명령을 다른 이름으로 등록한 우회 사본도 감싸고, guard를 선택한 원격 서버를 직접 연결한 항목은 지웁니다. Claude Code `.claude.json`의 프로젝트별 칸(`projects[경로].mcpServers`)도 검사합니다 |
 | L4 | [local_entry/hook.py](local_entry/hook.py) | Claude Code `PreToolUse`·`PostToolUse` 훅. 아래 두 가지를 판정합니다 |
 | 승인 | `approve`·`pending` 명령 | 검토 대기 정의를 승인합니다. 기본은 서비스(관리자)가 승인하고, 매니페스트가 허용하면 사용자도 자기 승인 목록에 승인할 수 있습니다 (D6-18) |
 
@@ -100,14 +100,15 @@ Claude Code는 승인 창에서 사용자가 무엇을 골랐는지 어떤 훅�
 
 ## 한계
 
-- 비독점이라 사용자가 guard 서버를 감싸지 않은 채로 다른 설정 파일에 추가하면, L3가 감시하는 파일이 아닌 한 래퍼를 거치지 않습니다. 이때는 L4 훅이 승인되지 않은 도구 호출을 막습니다.
+- 비독점이라 사용자가 guard 서버를 감싸지 않은 채로 다른 설정 파일에 추가하면, L3가 감시하는 파일이 아닌 한 래퍼를 거치지 않습니다. L4 훅은 서버 **이름**으로 guard 여부를 판단하므로, 같은 이름으로 추가한 경우에만 승인되지 않은 도구 호출을 막고 다른 이름의 사본은 막지 않습니다(실제 Claude Code로 확인, 2026-11-10).
+- 범위를 정하지 않은 `claude mcp add`(기본 범위)는 `.claude.json`의 `projects[경로].mcpServers`에 씁니다. L3는 Claude Code 설정에서 이 프로젝트별 칸도 검사해 guard 항목과 같은 명령의 사본을 감싸고 guard 원격 서버의 직접 연결을 지웁니다. 프로젝트별 칸에 guard 항목을 새로 넣지는 않습니다(비독점). 이 경우를 막으려면 `~/.claude.json`을 감시해야 하고, 그러면 맨 위 `mcpServers`(사용자 범위)에 guard 항목과 게이트웨이 항목이 추가됩니다. Claude Code도 이 파일을 수시로 고쳐 쓰므로 두 프로그램이 동시에 쓰면 한쪽 변경이 사라질 수 있습니다(미확인).
 - 로컬 경로의 오염 표시는 Claude Code 세션에서만, 훅이 실행될 때만 됩니다. Claude Desktop 채팅 앱은 훅이 없어 오염 표시와 외부 전송 차단이 **지원 범위 밖**입니다(D6-52). Desktop의 guard 로컬 서버에도 래퍼의 1·2단계 검사는 적용됩니다. 원격 게이트웨이는 자체 오염 표시와 외부 전송 차단이 있습니다([MVP 6](../06-http-gateway-server/README.md#세션-오염과-외부-전송-차단-m4)). MCP 외부 전송 도구는 오염된 Claude Code 세션에서 훅이 호출 직전에 거부합니다(D6-42 정의, `taint_exceptions`에 `mcp__서버__도구`로 넣은 도구는 승인 질문). 래퍼는 어느 세션이 목록을 묻는지 몰라 목록에서 빼지는 못합니다. 직접 연결한 서버는 이 동작이 없습니다. 게이트웨이를 거치는 도구(`mcp__mcp-guard__도구`)도 같은 규칙으로 막습니다(2026-11-04): 게이트웨이는 이 세션이 로컬에서 무엇을 읽었는지 모르기 때문입니다. 판정은 관리자가 로컬 정책에 `mcp-guard:도구`로 표시한 것을 따르고, 표시가 없으면 도구 이름과 호출 입력 이름으로 판단합니다(D6-42 힌트 규칙).
 - 기본 설정에서는 MCP 도구를 한 번만 써도 세션이 오염되어 Bash·WebFetch가 막힙니다. 작업 흐름이 자주 끊기면 `taint_sources`를 좁히거나 `taint_exceptions`를 쓰세요.
 - 래퍼는 서버 프로세스가 MCP 밖에서 하는 일(파일·네트워크 직접 접근)을 보지 못합니다. 범위 밖 트랙(코드 분석·OS 격리)입니다.
 - Semgrep 코드 검사는 Python·JavaScript·TypeScript의 알려진 패턴만 찾습니다. 난독화·동적 `require`·`eval`, 네이티브 모듈(`.node`)·WASM, Docker 이미지 안의 코드는 보지 못합니다. 발견 항목이 없다는 것은 안전하다는 뜻이 아닙니다. 보고서와 수락 기록은 승인 목록처럼 로컬 파일이라, 그 파일을 쓸 수 있는 사람은 수락을 꾸밀 수 있습니다.
-- L3는 파일 수정 시각을 주기적으로 확인하는 방식이고, 사용자가 감시 프로세스를 끌 수 있습니다.
+- L3는 파일 수정 시각을 주기적으로 확인하는 방식이고, 사용자가 감시 프로세스를 끌 수 있습니다. 설정을 바꾸고 다음 확인 전에 Claude Code를 실행하면 감싸지 않은 서버가 연결됩니다(실제 Claude Code로 확인, 2026-11-10).
 - Claude Desktop 설정 형식(`mcpServers`의 `command`·`args`·`env`, `type` 없음, 파일 위치 Windows `%APPDATA%\Claude\claude_desktop_config.json`, 저장 뒤 앱 재시작)은 MCP 공식 문서 [Connect to local MCP servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers)로 확인했습니다(2026-11-04). 같은 문서가 경로는 절대 경로여야 한다고 하므로, Desktop용 `render`는 매니페스트의 정책·승인·대기·감사 파일 경로가 상대 경로면 만들지 않습니다. Claude Code 형식과 훅 입력도 공식 문서로 확인했습니다.
-- 실제 Claude Code·Claude Desktop에서 실행해 보지 않았습니다. 테스트는 가짜 stdio 서버와 실제 파이프로 래퍼를 실행합니다.
+- 실제 Claude Code 2.1.319로 L1·L2·L4([MVP 6 검증 기록 4-1](../06-http-gateway-server/README.md#4-1-실제-claude-code-21319))와 L3(같은 문서 4-11)를 확인했습니다. Claude Desktop에서는 실행해 보지 않았습니다. 자동 테스트는 가짜 stdio 서버와 실제 파이프로 래퍼를 실행합니다.
 
 ## 참고 자료
 

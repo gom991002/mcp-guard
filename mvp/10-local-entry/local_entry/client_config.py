@@ -123,12 +123,33 @@ def rewrap(manifest: GuardManifest, config_path: Path, flavor: str) -> list[str]
     render = render_claude_desktop if flavor == "claude-desktop" else render_claude_code
     expected = render(manifest)["mcpServers"]
     config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
-    servers = config.setdefault("mcpServers", {})
+    changes = _fix_servers(manifest, config.setdefault("mcpServers", {}), expected, flavor, "", add=True)
+    # Claude Code's default ("local") scope: `claude mcp add` without --scope writes
+    # projects[<path>].mcpServers in ~/.claude.json (checked with 2.1.319, 2026-11-10).
+    # Bypass copies there are fixed too; guarded entries are not added to every project.
+    projects = config.get("projects")
+    if flavor == "claude-code" and isinstance(projects, dict):
+        for path, project in projects.items():
+            if isinstance(project, dict) and isinstance(project.get("mcpServers"), dict):
+                changes += _fix_servers(manifest, project["mcpServers"], expected, flavor,
+                                        f" in project {path}", add=False)
+    if changes:
+        if config_path.exists():
+            shutil.copyfile(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
+        temporary = config_path.with_suffix(config_path.suffix + ".tmp")
+        temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, config_path)
+    return changes
+
+
+def _fix_servers(manifest: GuardManifest, servers: dict[str, Any], expected: dict[str, Any],
+                 flavor: str, where: str, add: bool) -> list[str]:
+    """Restore guarded entries in one ``mcpServers`` map; ``add`` also adds missing ones."""
     changes: list[str] = []
     guarded = manifest.guarded_local()
     for name in guarded:
-        if servers.get(name) != expected[name]:
-            changes.append(f"{'rewrapped' if name in servers else 'added'} {name}")
+        if (add or name in servers) and servers.get(name) != expected[name]:
+            changes.append(f"{'rewrapped' if name in servers else 'added'} {name}{where}")
             servers[name] = expected[name]
     originals = {
         (entry["command"], tuple(entry.get("args", []))): name for name, entry in guarded.items()
@@ -142,19 +163,14 @@ def rewrap(manifest: GuardManifest, config_path: Path, flavor: str) -> list[str]
             servers[name] = wrapped_entry(manifest, original, guarded[original])
             if flavor == "claude-desktop":
                 servers[name].pop("type")
-            changes.append(f"rewrapped unguarded copy {name} of {original}")
+            changes.append(f"rewrapped unguarded copy {name} of {original}{where}")
         elif str(entry.get("url", "")).rstrip("/") in guarded_urls:
             del servers[name]
-            changes.append(f"removed direct copy {name} of a guarded remote server")
-    if GATEWAY_SERVER_NAME in expected and servers.get(GATEWAY_SERVER_NAME) != expected[GATEWAY_SERVER_NAME]:
+            changes.append(f"removed direct copy {name} of a guarded remote server{where}")
+    if (GATEWAY_SERVER_NAME in expected and (add or GATEWAY_SERVER_NAME in servers)
+            and servers.get(GATEWAY_SERVER_NAME) != expected[GATEWAY_SERVER_NAME]):
         servers[GATEWAY_SERVER_NAME] = expected[GATEWAY_SERVER_NAME]
-        changes.append(f"restored {GATEWAY_SERVER_NAME} gateway entry")
-    if changes:
-        if config_path.exists():
-            shutil.copyfile(config_path, config_path.with_suffix(config_path.suffix + ".bak"))
-        temporary = config_path.with_suffix(config_path.suffix + ".tmp")
-        temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, config_path)
+        changes.append(f"restored {GATEWAY_SERVER_NAME} gateway entry{where}")
     return changes
 
 

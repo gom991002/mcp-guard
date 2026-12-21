@@ -197,6 +197,7 @@ def _pypi_installed(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
         sites.add(site)
         headers = HeaderParser().parsestr((dist_info / "METADATA").read_text(encoding="utf-8"))
         files = {}
+        scripts = {}  # files outside site-packages: hash without the installer's interpreter line
         claimed.add(_rel(root, dist_info / "RECORD"))  # rewritten by the installer
         record = (dist_info / "RECORD").read_text(encoding="utf-8")
         for row in csv.reader(io.StringIO(record)):
@@ -204,11 +205,14 @@ def _pypi_installed(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
                 continue
             path = (site / row[0]).resolve()
             if path.is_file() and path.is_relative_to(root):
-                files[_rel(site, path) if path.is_relative_to(site) else "../" + _rel(root, path)] = \
-                    _hash_file(path)
+                key = _rel(site, path) if path.is_relative_to(site) else "../" + _rel(root, path)
+                files[key] = _hash_file(path)
+                if key.startswith("../"):
+                    scripts[key] = hashlib.sha256(_script_body(path.read_bytes())).hexdigest()
                 claimed.add(_rel(root, path))
         packages.append({"name": str(headers.get("Name", "")), "version": str(headers.get("Version", "")),
                          "path": _rel(root, dist_info), "site": _rel(root, site), "files": files,
+                         "scripts": scripts,
                          "tags": [line.split(":", 1)[1].strip() for line in
                                   (dist_info / "WHEEL").read_text(encoding="utf-8").splitlines()
                                   if line.startswith("Tag:")] if (dist_info / "WHEEL").is_file() else []})
@@ -358,9 +362,64 @@ def _check_pypi(package: dict[str, Any], root: Path, fetch: Fetch, fetch_bytes: 
         return findings + [_finding("2-A5_DEPENDENCY_TAMPERED", "", "wheel differs from its PyPI digest",
                                     "block", "2-A5")]
     dist_info = PurePosixPath(package["path"]).name
+    findings += _compare_scripts(package, _wheel_scripts(data))
     return findings + _compare(package["files"], _wheel_files(data), ignore=lambda path: (
         path.startswith("../") or path.endswith(".pyc") or
         (path.startswith(dist_info + "/") and path.split("/", 1)[1] in _INSTALLER_FILES)))
+
+
+def _script_body(data: bytes) -> bytes:
+    """A script without its interpreter line, which the installer writes (wheel spec, ``#!python``).
+
+    A POSIX installer whose interpreter path has spaces writes a three-line
+    ``/bin/sh`` trampoline instead of one ``#!`` line; both are removed.
+    """
+    if data.startswith(b"#!/bin/sh\n'''exec' "):
+        return data.split(b"\n", 3)[3] if data.count(b"\n") >= 3 else b""
+    if data.startswith(b"#!"):
+        return data.split(b"\n", 1)[1] if b"\n" in data else b""
+    return data
+
+
+def _wheel_scripts(data: bytes) -> dict[str, tuple[bool, str, str]]:
+    """Wheel ``.data/scripts`` files: name -> (rewritten by installer, full hash, body hash)."""
+    scripts = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as wheel:  # already validated by _wheel_files
+        for info in wheel.infolist():
+            first, _, rest = info.filename.partition("/")
+            scheme, _, name = rest.partition("/")
+            if info.is_dir() or not first.endswith(".data") or scheme != "scripts" or not name or "/" in name:
+                continue
+            content = wheel.read(info)
+            scripts[name] = (content.startswith(b"#!python"), hashlib.sha256(content).hexdigest(),
+                             hashlib.sha256(_script_body(content)).hexdigest())
+    return scripts
+
+
+def _compare_scripts(package: dict[str, Any],
+                     archive: dict[str, tuple[bool, str, str]]) -> list[dict[str, Any]]:
+    """Scripts a wheel installs outside site-packages, against the published wheel.
+
+    An MCP server can ship its whole program as such a script. The installer may only
+    rewrite a ``#!python`` first line; everything else must match. Entry-point launchers
+    the installer generates are not in the wheel and stay covered by the install tree hash.
+    """
+    installed: dict[str, list[str]] = {}
+    for path in package.get("scripts", {}):
+        installed.setdefault(PurePosixPath(path).name, []).append(path)
+    changed = []
+    for name, (rewritten, full, body) in sorted(archive.items()):
+        paths = installed.get(name, [])
+        if not paths:
+            changed.append(name)
+        for path in paths:
+            ok = package["scripts"][path] == body if rewritten else package["files"][path] == full
+            if not ok:
+                changed.append(path)
+    if not changed:
+        return []
+    return [_finding("2-A5_DEPENDENCY_TAMPERED", "", _sample(changed) + " differ from or are missing "
+                     "against the scripts in the published wheel", "block", "2-A5")]
 
 
 def _compare(installed: dict[str, str], archive: dict[str, str],

@@ -18,6 +18,7 @@ from mcp_guard.b_signals import TextScorer
 from mcp_guard.audit import AuditFinding, AuditRecorder, audit_event
 from rule_sets.waf_gateway_rules import GatewayRequest
 
+from .api_docs import PATHS as API_DOC_PATHS
 from .models import HttpRequest, HttpResponse
 
 
@@ -45,6 +46,7 @@ class HttpGatewayAdapter:
         approval_page: Any | None = None,
         session_epochs: Any | None = None,
         new_session_url: str = "",
+        api_docs: Any | None = None,
     ) -> None:
         """``auth`` is a cloud_entry AuthorizationServer (C2); None keeps /mcp open.
 
@@ -63,6 +65,7 @@ class HttpGatewayAdapter:
         self._review_page = review_page  # D6-45, only with --allow-user-reapproval
         self._approval_page = approval_page  # D6-49 exceptions and the new-session button
         self._session_epochs = session_epochs  # a user's "start a new session" (session_epochs.py)
+        self._api_docs = api_docs  # Swagger UI, only with --api-docs on loopback (api_docs.py)
         self._config = config
         self._throttle = throttle
         self._sleep_on_delay = sleep_on_delay
@@ -125,6 +128,9 @@ class HttpGatewayAdapter:
             request, decision = admitted
             delay_headers = self._delay_headers(decision, sleep=False)
         path, _, query = request.path.partition("?")
+        if self._api_docs is not None and path in API_DOC_PATHS:
+            page = self._api_docs.handle(request.method, path)
+            return HttpResponse(page.status_code, {**page.headers, **delay_headers}, page.body)
         if self._review_page is not None and (path == "/review" or path.startswith("/review/")):
             page = self._review_page.handle(request.method, path, request.headers, request.body)
             return HttpResponse(page.status_code,

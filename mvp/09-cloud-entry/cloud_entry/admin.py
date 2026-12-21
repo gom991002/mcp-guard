@@ -1,6 +1,7 @@
 """Administrator commands for the cloud entry path.
 
 python -m cloud_entry.admin add-user --users /config/users.json alice
+python -m cloud_entry.admin remove-user --users /config/users.json alice
 python -m cloud_entry.admin add-client --clients /config/oauth-clients.json --family gemini \
     --redirect-uri https://vertexaisearch.cloud.google.com/oauth-redirect gemini-enterprise
 python -m cloud_entry.admin init-key --key /data/signing.key
@@ -33,6 +34,30 @@ def add_user(users_path: Path, username: str, password: str) -> None:
     temporary = users_path.with_suffix(users_path.suffix + ".tmp")
     temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.replace(temporary, users_path)
+
+
+def remove_user(users_path: Path, username: str) -> bool:
+    """Remove a user; the running gateway stops their sign-in and token refresh."""
+    if not users_path.exists():
+        return False
+    payload = json.loads(users_path.read_text(encoding="utf-8"))
+    if payload.get("users", {}).pop(username, None) is None:
+        return False
+    temporary = users_path.with_suffix(users_path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(temporary, users_path)
+    return True
+
+
+def _new_password() -> str:
+    """The password from MCP_GUARD_NEW_PASSWORD, or typed twice (input is not shown)."""
+    password = os.environ.get("MCP_GUARD_NEW_PASSWORD")
+    if password:
+        return password
+    password = getpass.getpass("password: ")
+    if getpass.getpass("password again: ") != password:
+        raise SystemExit("passwords do not match; nothing was saved")
+    return password
 
 
 FAMILIES = ("claude", "chatgpt", "codex", "gemini", "other")
@@ -68,6 +93,9 @@ def main(argv: list[str] | None = None) -> int:
     user = commands.add_parser("add-user", help="add or reset a user who may sign in")
     user.add_argument("--users", required=True, type=Path)
     user.add_argument("username")
+    remove = commands.add_parser("remove-user", help="remove a user (sign-in and token refresh stop)")
+    remove.add_argument("--users", required=True, type=Path)
+    remove.add_argument("username")
     client = commands.add_parser("add-client",
                                  help="register a confidential OAuth client, e.g. Gemini Enterprise")
     client.add_argument("--clients", required=True, type=Path)
@@ -79,9 +107,15 @@ def main(argv: list[str] | None = None) -> int:
     key.add_argument("--key", required=True, type=Path)
     args = parser.parse_args(argv)
     if args.command == "add-user":
-        password = os.environ.get("MCP_GUARD_NEW_PASSWORD") or getpass.getpass("password: ")
-        add_user(args.users, args.username, password)
-        print(f"user {args.username} saved to {args.users}", file=sys.stderr)
+        add_user(args.users, args.username, _new_password())
+        print(f"user {args.username} saved to {args.users} (the running gateway reads it again)",
+              file=sys.stderr)
+    elif args.command == "remove-user":
+        if not remove_user(args.users, args.username):
+            print(f"user {args.username} is not in {args.users}", file=sys.stderr)
+            return 1
+        print(f"user {args.username} removed; their current access token ends within an hour",
+              file=sys.stderr)
     elif args.command == "add-client":
         secret = add_client(args.clients, args.client_id, args.redirect_uri, args.family, args.name)
         print(f"client {args.client_id} saved to {args.clients}; its secret (shown once):",

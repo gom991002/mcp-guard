@@ -27,3 +27,7 @@ src/mcp_guard/data/popular_pypi.txt
 
 # Local full-project backup archives
 mcp-guard_*.zip
+
+# Local scratch: live-run logs, downloaded wheels, temp scripts
+._stage1_live_*/
+.tmp_*.py

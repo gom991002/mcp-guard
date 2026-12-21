@@ -99,6 +99,43 @@ def verify_stage1(entry: dict[str, Any], *,
     return _verify_package(entry, spec, fetch, osv, b_scored_elsewhere, trusted_publishers)
 
 
+def verify_remote_registry(registry_name: str, registry_version: str, url: str, *,
+                           fetch: Callable[[str], dict[str, Any]] = fetch_json,
+                           trusted_publishers: frozenset[str] = frozenset(),
+                           ) -> dict[str, str]:
+    """Registry identity of a remote-only server the gateway relays to (optional per server).
+
+    The administrator names the official Registry server and exact version; the
+    configured upstream URL must be one of that version's ``remotes`` with the
+    ``streamable-http`` transport, and the record must be active. URLs are compared
+    exactly, so a templated remote URL (``{...}``) never matches. Like the local path,
+    this proves only that the Registry name's owner listed the URL; the Registry
+    verifies the namespace, not who runs the server.
+    """
+    if not isinstance(registry_name, str) or not _SERVER_NAME.fullmatch(registry_name):
+        raise Stage1Error("S1_REGISTRY_ID_INVALID", "Registry name is not a full namespace/server name")
+    publisher = registry_name.partition("/")[0]
+    if trusted_publishers and publisher not in trusted_publishers:
+        raise Stage1Error("S1_REGISTRY_PUBLISHER_NOT_ALLOWED",
+                          f"Registry publisher {publisher} is not in the policy's trusted_registry_publishers")
+    version = _version({"registry_version": registry_version}, "registry_version")
+    record = fetch(f"{REGISTRY}/v0.1/servers/{quote(registry_name, safe='')}/versions/"
+                   f"{quote(version, safe='')}")
+    server = record.get("server")
+    official = record.get("_meta", {}).get(OFFICIAL_META) if isinstance(record.get("_meta"), dict) else None
+    if (not isinstance(server, dict) or server.get("name") != registry_name or
+            server.get("version") != version or
+            not isinstance(official, dict) or official.get("status") != "active"):
+        raise Stage1Error("S1_REGISTRY_ID_MISMATCH", "Registry record or status differs from approval")
+    remotes = server.get("remotes")
+    listed = [r for r in remotes if isinstance(r, dict) and r.get("type") == "streamable-http"
+              and r.get("url") == url] if isinstance(remotes, list) else []
+    if not listed:
+        raise Stage1Error("S1_REMOTE_NOT_LISTED",
+                          "Upstream URL is not a streamable-http remote of this Registry server version")
+    return {"provider": "remote", "registry_name": registry_name, "registry_version": version, "url": url}
+
+
 def _verify_package(entry: dict[str, Any], spec: dict[str, Any],
                     fetch: Callable[[str], dict[str, Any]],
                     osv: Callable[[list[tuple[str, str, str]]], list[list[str]]] | None,
@@ -147,8 +184,11 @@ def _verify_package(entry: dict[str, Any], spec: dict[str, Any],
     if not isinstance(packages, list):
         raise Stage1Error("S1_PACKAGE_NOT_LISTED", "Registry has no matching package")
     expected_base = "https://registry.npmjs.org" if provider == "npm" else "https://pypi.org"
+    # registryBaseUrl is optional. When publishing, the official Registry fills an empty
+    # value with the ecosystem's registry and rejects any other value (its npm and PyPI
+    # validators, checked 2026-11-10), so an empty value means that registry.
     matched = [p for p in packages if isinstance(p, dict) and
-               p.get("registryType") == provider and p.get("registryBaseUrl") == expected_base and
+               p.get("registryType") == provider and (p.get("registryBaseUrl") or expected_base) == expected_base and
                p.get("identifier") == identifier and p.get("version") == package_version and
                isinstance(p.get("transport"), dict) and p["transport"].get("type") == "stdio"]
     if len(matched) != 1:
@@ -158,9 +198,9 @@ def _verify_package(entry: dict[str, Any], spec: dict[str, Any],
         raise Stage1Error("2-A5_ARTIFACT_CHANGED", "Registry package digest differs", "2-A5")
 
     if provider == "npm":
-        _verify_npm(fetch, identifier, package_version, archive, approved_digest)
+        _verify_npm(fetch, identifier, package_version, archive, approved_digest, name)
     else:
-        _verify_pypi(fetch, identifier, package_version, archive, approved_digest)
+        _verify_pypi(fetch, identifier, package_version, archive, approved_digest, name)
     from .dependencies import query_osv, verify_dependency_lock
 
     dependencies = verify_dependency_lock(spec, provider, install_root, installed_digest,
@@ -173,12 +213,17 @@ def _verify_package(entry: dict[str, Any], spec: dict[str, Any],
 
 
 def _verify_npm(fetch: Callable[[str], dict[str, Any]], identifier: str,
-                version: str, archive: Path, approved_digest: str) -> None:
+                version: str, archive: Path, approved_digest: str, server_name: str) -> None:
     url = f"https://registry.npmjs.org/{quote(identifier, safe='')}/{quote(version, safe='')}"
     release = fetch(url)
     dist = release.get("dist")
     if release.get("name") != identifier or release.get("version") != version or not isinstance(dist, dict):
         raise Stage1Error("S1_PACKAGE_RELEASE_MISMATCH", "npm release identity differs")
+    # The package's own claim to the Registry name, which the Registry checks when the
+    # server is published: package.json "mcpName" must equal the server name exactly.
+    if release.get("mcpName") != server_name:
+        raise Stage1Error("S1_REGISTRY_OWNERSHIP_MISMATCH",
+                          "npm release does not name this Registry server in mcpName")
     integrity = dist.get("integrity")
     if not isinstance(integrity, str) or not integrity.startswith("sha512-"):
         raise Stage1Error("S1_PACKAGE_INTEGRITY_MISSING", "npm release has no SHA-512 integrity")
@@ -193,7 +238,7 @@ def _verify_npm(fetch: Callable[[str], dict[str, Any]], identifier: str,
 
 
 def _verify_pypi(fetch: Callable[[str], dict[str, Any]], identifier: str,
-                 version: str, archive: Path, approved_digest: str) -> None:
+                 version: str, archive: Path, approved_digest: str, server_name: str) -> None:
     url = f"https://pypi.org/pypi/{quote(identifier, safe='')}/{quote(version, safe='')}/json"
     release = fetch(url)
     info = release.get("info")
@@ -201,6 +246,10 @@ def _verify_pypi(fetch: Callable[[str], dict[str, Any]], identifier: str,
     if (not isinstance(info, dict) or info.get("version") != version or
             not isinstance(info.get("name"), str) or normalized(info["name"]) != normalized(identifier)):
         raise Stage1Error("S1_PACKAGE_RELEASE_MISMATCH", "PyPI release version differs")
+    description = info.get("description")
+    if not isinstance(description, str) or not has_mcp_name_token(description, server_name):
+        raise Stage1Error("S1_REGISTRY_OWNERSHIP_MISMATCH",
+                          "PyPI description has no 'mcp-name: <server>' token for this Registry server")
     files = release.get("urls")
     if not isinstance(files, list):
         raise Stage1Error("S1_PACKAGE_INTEGRITY_MISSING", "PyPI release has no files")
@@ -214,6 +263,27 @@ def _verify_pypi(fetch: Callable[[str], dict[str, Any]], identifier: str,
         raise Stage1Error("S1_PACKAGE_INTEGRITY_MISSING", "PyPI release has no SHA-256 digest")
     if expected.lower() != approved_digest:
         raise Stage1Error("2-A5_ARTIFACT_CHANGED", "PyPI distribution digest differs", "2-A5")
+
+
+_SERVER_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._/-")
+
+
+def has_mcp_name_token(content: str, server_name: str) -> bool:
+    """The Registry's README ownership token: ``mcp-name: <server>`` as a whole token.
+
+    Same rule as the official Registry (internal/validators/registries/mcpname.go,
+    read 2026-11-10): the name must not continue with a server-name character, so
+    ``mcp-name: a/widget-pro`` does not claim ``a/widget``; a ``-->`` or ``--!>``
+    right after it (a hidden HTML comment) still ends the token.
+    """
+    token = "mcp-name: " + server_name
+    start = 0
+    while (index := content.find(token, start)) >= 0:
+        rest = content[index + len(token):]
+        if not rest or rest[0] not in _SERVER_NAME_CHARS or rest.startswith(("-->", "--!>")):
+            return True
+        start = index + 1
+    return False
 
 
 def _verify_docker(entry: dict[str, Any], spec: dict[str, Any]) -> dict[str, str]:
@@ -234,8 +304,35 @@ def _verify_docker(entry: dict[str, Any], spec: dict[str, Any]) -> dict[str, str
                      "--servers", server_id, "--verify-signatures", "--watch=false"]
     if entry.get("args") != expected_args:
         raise Stage1Error("S1_DOCKER_CONFIG_INVALID", "Docker gateway must use the pinned catalog and signature verification")
+    _verify_docker_catalog(catalog, server_id)
     return {"provider": "docker", "server_id": server_id,
             "catalog_sha256": approved_digest, "executable_sha256": executable_digest}
+
+
+_DOCKER_IMAGE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+
+
+def _verify_docker_catalog(catalog: Path, server_id: str) -> None:
+    """The pinned catalog must define the server as a digest-pinned image.
+
+    Checked live on 2026-11-10 with Docker MCP gateway v0.43.3: given a catalog it
+    cannot read as a ``registry`` map (for example the newer ``ref``/``servers``
+    format) or one without the server, ``gateway run --catalog`` starts with zero
+    tools and verifies no image signature. JSON is required because it is valid YAML
+    for Docker and readable here without a YAML library.
+    """
+    try:
+        data = json.loads(catalog.read_bytes())
+    except (ValueError, UnicodeDecodeError) as error:
+        raise Stage1Error("S1_DOCKER_CONFIG_INVALID", "Docker catalog must be JSON") from error
+    registry = data.get("registry") if isinstance(data, dict) else None
+    server = registry.get(server_id) if isinstance(registry, dict) else None
+    if not isinstance(server, dict):
+        raise Stage1Error("S1_DOCKER_CONFIG_INVALID",
+                          "Docker catalog has no 'registry' entry for this server ID")
+    image = server.get("image")
+    if not isinstance(image, str) or not _DOCKER_IMAGE.fullmatch(image):
+        raise Stage1Error("2-A5_VERSION_NOT_PINNED", "Docker image must be pinned by sha256 digest", "2-A5")
 
 
 def _verify_local(entry: dict[str, Any], spec: dict[str, Any]) -> dict[str, str]:

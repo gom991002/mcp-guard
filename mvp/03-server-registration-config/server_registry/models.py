@@ -21,6 +21,9 @@ class RegisteredServer:
     enabled: bool
     source: str
     tools: tuple[RegisteredTool, ...]
+    # Optional official MCP Registry identity of a remote-only server (stage 1).
+    registry_name: str = ""
+    registry_version: str = ""
 
 
 @dataclass(frozen=True)

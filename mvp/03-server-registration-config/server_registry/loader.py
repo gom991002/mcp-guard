@@ -48,6 +48,9 @@ def _server_from_dict(payload: dict[str, Any]) -> RegisteredServer:
     tools = payload.get("tools", [])
     if not isinstance(tools, list):
         raise ValueError("server tools must be a list")
+    registry = payload.get("registry", {})
+    if not isinstance(registry, dict) or (registry and set(registry) != {"name", "version"}):
+        raise ValueError("server registry must be an object with name and version")
     return RegisteredServer(
         name=_required_str(payload, "name"),
         namespace=_required_str(payload, "namespace"),
@@ -56,6 +59,8 @@ def _server_from_dict(payload: dict[str, Any]) -> RegisteredServer:
         enabled=_optional_bool(payload, "enabled", True),
         source=_optional_str(payload, "source", "gateway"),
         tools=tuple(_tool_from_dict(tool) for tool in tools),
+        registry_name=_required_str(registry, "name") if registry else "",
+        registry_version=_required_str(registry, "version") if registry else "",
     )
 
 
@@ -95,6 +100,8 @@ def _to_upstream(server: RegisteredServer) -> UpstreamServer:
         transport=server.transport,
         url=server.url,
         source=server.source,
+        registry_name=server.registry_name,
+        registry_version=server.registry_version,
     )
 
 

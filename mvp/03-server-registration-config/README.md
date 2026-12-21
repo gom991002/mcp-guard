@@ -8,6 +8,7 @@ MVP 세 번째 작업 구역입니다.
 
 - `servers.json` 형식 정의
 - 서버 이름, namespace, endpoint URL, transport, 도구 목록 로딩
+- 선택 항목 `registry`(`name`, `version`) 로딩: 원격 서버의 공식 MCP Registry 신원으로, MVP 6 게이트웨이가 시작할 때 확인 ([사용법](../06-http-gateway-server/README.md#원격-서버의-registry-신원-확인-1단계-d6-59), D6-59)
 - 서버 이름과 도구 이름 중복 검사. 도구 이름은 LLM에 평평한 목록으로 노출되므로, enabled 서버 전체에서 중복되면 fail-closed로 봅니다.
 - 정책 파일의 `registered_servers`와 등록 설정의 정합성 검사
 - MVP 2 `GatewayConfig`로 변환

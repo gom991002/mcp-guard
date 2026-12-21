@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>mcp-guard | 개발자 문서</title>
+  <link rel="stylesheet" href="{{CDN}}/swagger-ui.css" integrity="{{CSS_SRI}}" crossorigin="anonymous">
+  <link rel="stylesheet" href="/docs/guide.css">
+</head>
+<body>
+  <div class="mg-page">
+    <header class="mg-topbar">
+      <div class="mg-wrap mg-topbar-inner">
+        <a class="mg-brand" href="#top" aria-label="mcp-guard 개발자 문서"><span class="mg-brand-mark" aria-hidden="true">◆</span> mcp-guard <small>DEVELOPER GUIDE</small></a>
+        <nav aria-label="문서 목차">
+          <a href="#paths">구성</a><a href="#threats">방어 규칙</a><a href="#how">처리 순서</a><a href="#contract">HTTP 계약</a><a href="#api">API 명세</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top" class="mg-wrap">
+      <section class="mg-hero" aria-labelledby="mg-title">
+        <div>
+          <h1 id="mg-title">MCP 도구 검증·중계</h1>
+          <ul class="mg-hero-list">
+            <li>진입 경로: 로컬 stdio 래퍼 / 원격 HTTP 게이트웨이</li>
+            <li>검사 대상: 서버 신원, 도구 정의, 호출 인자, 원 서버 응답</li>
+            <li>중계 조건: 승인된 서버와 <code>allow</code> 도구</li>
+          </ul>
+        </div>
+      </section>
+
+      <figure class="mg-figure">
+        <picture>
+          <source media="(max-width: 640px)" srcset="/docs/flow-mobile.svg" type="image/svg+xml">
+          <img src="/docs/flow.svg" alt="AI 클라이언트가 mcp-guard를 거쳐 MCP 서버에 연결하는 흐름. 로컬은 0~4단계, 원격은 0·2·3·4단계 검사.">
+        </picture>
+        <figcaption>A-01·A-02 축약: 로컬 0–4단계 / 원격 0·2–4단계 · 요청·응답 모두 검사 코어 경유</figcaption>
+      </figure>
+
+      <section id="paths" class="mg-section" aria-labelledby="paths-title">
+        <div class="mg-section-head"><p>01 / 연결 구성</p><h2 id="paths-title">진입 경로</h2></div>
+        <div class="mg-paths">
+          <article class="mg-path"><div><span>LOCAL · L1–L4</span><h3>로컬 stdio 래퍼</h3></div>
+            <p><code>AI 클라이언트 → L2 래퍼 → 원 MCP 서버</code></p>
+            <ul><li>매니페스트: <code>guard: true</code>·<code>stage1</code>·승인 목록; 설정 생성 명령으로 래퍼 배포</li><li>서버 실행 전 공급 경로·버전·파일 무결성 확인(1단계)</li><li>L2 래퍼: <code>tools/list</code>·<code>tools/call</code> 중계 및 판정</li><li>Claude Code L4 훅: 클라이언트 도구 호출 추가 검사</li></ul></article>
+          <article class="mg-path"><div><span>REMOTE · C1–C3</span><h3>원격 HTTP 게이트웨이</h3></div>
+            <p><code>AI 클라이언트 → POST /mcp → 원 MCP 서버</code></p>
+            <ul><li><code>servers.json</code>: 도구 이름·정의 해시·정책 검토; <code>--approve-server</code>: 서버 신원 승인</li><li><code>--live-tools</code>: 실제 목록·호출 중계; <code>--auth oauth</code>: C2 로그인·C3 자격증명 경로</li><li>적용: 등록·응답·호출 검사(2–4단계); 로컬 패키지 검사(1단계) 제외</li></ul></article>
+        </div>
+      </section>
+
+      <section id="threats" class="mg-section" aria-labelledby="threats-title">
+        <div class="mg-section-head"><p>02 / 공격 유형과 판정</p><h2 id="threats-title">공격 유형별 검사·판정</h2></div>
+        <div class="mg-threats">
+          <article class="mg-threat">
+            <div class="mg-threat-type"><span class="mg-number">0</span><div><h3>진입 우회 · 미승인 서버</h3><p>보호 연결의 설정을 바꾸거나 등록하지 않은 원 서버로 연결 시도</p></div></div>
+            <div class="mg-defense"><span>S0 · L2/L3 · C1</span><ul><li>L3 감시 설정 시 래퍼 해제 항목 재래핑; L2 기동 실패 시 원 서버 연결 거부</li><li>게이트웨이 입구 규칙·서버 승인 기록·현재 설정 대조</li><li>미승인 서버: 목록 제외 / 호출 시 JSON-RPC 오류</li></ul></div>
+          </article>
+          <article class="mg-threat">
+            <div class="mg-threat-type"><span class="mg-number">①</span><div><h3>서버·도구 신원 위장</h3><p>유사 패키지나 혼동 문자의 도구 이름을 승인 대상처럼 제시</p></div></div>
+            <div class="mg-defense"><span>S1 · 2-A5 · M2</span><ul><li>로컬 설치물의 Registry 기록·배포 파일·고정 버전 대조</li><li>도구 이름을 서버에 결속하고 보호 이름·유사 이름 검사</li><li>확정적 불일치는 차단, 애매한 유사성은 검토</li></ul></div>
+          </article>
+          <article class="mg-threat">
+            <div class="mg-threat-type"><span class="mg-number">②</span><div><h3>도구 정의 변조</h3><p>승인 후 입력 스키마나 설명문을 바꾸고 다른 도구 호출을 지시</p></div></div>
+            <div class="mg-defense"><span>M3 · M5 · B</span><ul><li>승인 해시와 현재 정의 불일치 → 재승인 대기</li><li>민감 세션: 서버 작성 설명문 대체; 지시 문구: B 검토 신호</li><li><code>review</code> 도구: <code>tools/list</code> 비노출·호출 직전 재검사</li></ul></div>
+          </article>
+          <article class="mg-threat">
+            <div class="mg-threat-type"><span class="mg-number">③</span><div><h3>원 서버 응답을 통한 지시 주입</h3><p>메일·문서·웹 결과가 다음 도구 호출에 외부 전송을 유도</p></div></div>
+            <div class="mg-defense"><span>M4 · 3-A4</span><ul><li><code>trusted_output</code> 외 원 서버 결과 → 세션 오염</li><li>외부 전송 도구: 목록 제외·호출 직전 거부</li><li>설정된 수신자·URL·공개 범위: 일회성 승인; 사전 지정 예외: 3-A4 승인</li></ul></div>
+          </article>
+        </div>
+      </section>
+
+      <section id="how" class="mg-section" aria-labelledby="how-title">
+        <div class="mg-section-head"><p>03 / 처리 순서</p><h2 id="how-title"><code>tools/list</code>에서 다음 <code>tools/call</code>까지</h2></div>
+        <ol class="mg-steps">
+          <li><span>01</span><div><h3>입구 검사 <small>S0 · C2</small></h3><p><code>POST /mcp</code>: 경로·JSON-RPC·Origin·미러 헤더 검사; OAuth 모드: Bearer 토큰 검증</p></div></li>
+          <li><span>02</span><div><h3>서버 승인 <small>0단계 · 로컬 1단계</small></h3><p>관리자 승인 기록 ↔ 서버 설정 대조; 로컬 L2: 프로세스 시작 전 패키지·파일 고정 상태 확인</p></div></li>
+          <li><span>03</span><div><h3><code>tools/list</code> 중계 <small>2단계 · M2/M3/M5</small></h3><p>원 서버 정의에 등록 검사·B 신호 적용; <code>allow</code>만 노출, <code>review</code> 비노출</p></div></li>
+          <li><span>04</span><div><h3><code>tools/call</code> 재검사 <small>4단계 · M4</small></h3><p>호출 직전 원 서버 목록·정책 재대조; M4 오염 상태·값 정책 통과 시 원 서버 중계</p></div></li>
+          <li><span>05</span><div><h3>응답·후속 호출 <small>3·4단계 · M4</small></h3><p><code>trusted_output</code> 외 결과 → 세션 오염; 후속 외부 전송 도구 목록 제외·호출 거부</p></div></li>
+        </ol>
+        <div class="mg-decision"><strong>판정 · 감사</strong><p>A: <code>allow / review / block</code> 결정 · B: <code>signal</code>로 <code>review</code>까지 상향, 단독 <code>block</code> 없음 · M1: 등록·호출·응답 판정과 근거 코드 기록</p></div>
+      </section>
+
+      <section id="contract" class="mg-section" aria-labelledby="contract-title">
+        <div class="mg-section-head"><p>04 / HTTP 계약</p><h2 id="contract-title">게이트웨이에 보내는 MCP 요청</h2></div>
+        <div class="mg-contract">
+          <div class="mg-code-intro"><h3><code>tools/call</code> 예시</h3><ul class="mg-code-notes"><li><code>company.search</code>: 문서용 이름; 실제 <code>tools/list</code> 승인 이름·스키마로 교체</li><li><code>Authorization</code>: <code>--auth oauth</code> 모드에서만 사용</li></ul><p class="mg-scroll-hint">좁은 화면: 코드 블록 좌우 스크롤 →</p></div>
+          <pre><code>POST /mcp
+Content-Type: application/json
+MCP-Protocol-Version: {{PROTOCOL_VERSION}}
+Mcp-Method: tools/call
+Mcp-Name: company.search
+Authorization: Bearer &lt;access-token&gt;
+
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "company.search",
+    "arguments": {"query": "hello"},
+    "_meta": {"io.modelcontextprotocol/protocolVersion": "{{PROTOCOL_VERSION}}"}
+  }
+}</code></pre>
+        </div>
+        <div class="mg-contract-notes">
+          <div><strong>입구 규칙</strong><ul><li>요청당 JSON-RPC 메시지 1개; 배치 거부</li><li><code>MCP-Protocol-Version</code>·<code>Mcp-Method</code>·호출 시 <code>Mcp-Name</code>: 본문과 동일</li></ul></div>
+          <div><strong>결과 읽기</strong><ul><li>HTTP <code>200</code>에도 JSON-RPC <code>error</code> 가능</li><li>등록 보류·차단: <code>error.data.decision.verdict</code>·<code>findings</code>; 원 서버 호출 없음</li></ul></div>
+          <div><strong>목록 메타데이터</strong><ul><li><code>tools/list</code> 응답의 <code>_meta</code>: <code>mcp_guard/pendingReview</code>·<code>mcp_guard/withheldInTaintedSession</code>·<code>mcp_guard/descriptionsReplaced</code> (해당 시)</li></ul></div>
+        </div>
+      </section>
+
+      <section id="limits" class="mg-section mg-limits" aria-labelledby="limits-title">
+        <div class="mg-section-head"><p>05 / 적용 범위</p><h2 id="limits-title">적용 범위·한계</h2></div>
+        <ul>
+          <li><strong>직접 연결:</strong> 원 서버 URL·로컬 서버 직접 사용 시 검사 우회; 보호 대상은 래퍼·게이트웨이로 연결</li>
+          <li><strong>공급 경로:</strong> 1단계 로컬 전용; 원격 Registry 네임스페이스 확인은 URL 운영자 소유권 증명 아님</li>
+          <li><strong>클라이언트:</strong> Claude Desktop 로컬 연결의 대화 오염·외부 전송 봉쇄 미지원; 래퍼 설치·등록 검사 적용</li>
+          <li><strong>목적지 정책:</strong> <code>m4_value_policy</code> 설정 시 수신자·BCC·URL·공개 범위 검사; 미인식 필드·자유 텍스트 목적지 누락 가능</li>
+          <li><strong>신뢰 등급:</strong> <code>trusted_output</code> 응답은 세션 오염 제외; 잘못 지정하면 주입 응답 뒤 전송 도구 유지</li>
+          <li><strong>서버 내부:</strong> MCP 경계 메시지 검사만 담당; 원 서버 코드 수정·운영체제 격리 별도</li>
+          <li><strong>감사 실패:</strong> M1 쓰기 실패 시 요청 계속 처리; 감사 저장소 장애 구간 기록 공백 가능</li>
+        </ul>
+      </section>
+    </main>
+
+    <section id="api" class="mg-api" aria-labelledby="api-title">
+      <div class="mg-wrap"><h2 id="api-title">API 명세</h2><p>접속점: <code>/mcp</code> · 문서 노출: 루프백 <code>--api-docs</code> · 명세 파일: <a href="/openapi.json">OpenAPI JSON</a></p></div>
+      <div class="mg-api-frame"><div id="swagger-ui"></div></div>
+    </section>
+  </div>
+  <script src="{{CDN}}/swagger-ui-bundle.js" integrity="{{BUNDLE_SRI}}" crossorigin="anonymous"></script>
+  <script src="/docs/init.js"></script>
+</body>
+</html>

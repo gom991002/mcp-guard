@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 600" role="img" aria-labelledby="title desc">
+  <title id="title">mcp-guard 보호 연결 흐름</title>
+  <desc id="desc">AI 클라이언트에서 mcp-guard 검사 코어를 거쳐 MCP 서버로 연결한다. 로컬은 0부터 4단계까지, 원격은 0, 2, 3, 4단계를 거친다.</desc>
+  <defs><marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M1 1l6 3.5L1 8" fill="none" stroke="#38c9bc" stroke-width="2" stroke-linecap="round"/></marker></defs>
+  <rect width="390" height="600" rx="20" fill="#102b43"/>
+  <text x="23" y="39" fill="#9de5db" font-size="13" font-weight="700" font-family="Arial, sans-serif" letter-spacing="1.4">PROTECTED MCP CONNECTION</text>
+  <rect x="22" y="63" width="346" height="74" rx="12" fill="#1d435d" stroke="#5f8ba2"/>
+  <text x="43" y="94" fill="#fff" font-size="19" font-weight="700" font-family="Arial, sans-serif">AI 클라이언트</text>
+  <text x="43" y="120" fill="#c8dce9" font-size="14" font-family="Arial, sans-serif">도구 목록 조회 · 도구 호출</text>
+  <path d="M195 142v29" stroke="#38c9bc" stroke-width="3" marker-end="url(#arrow)"/>
+  <rect x="22" y="182" width="346" height="229" rx="14" fill="#f7fbfb"/>
+  <text x="43" y="216" fill="#0e3449" font-size="20" font-weight="700" font-family="Arial, sans-serif">mcp-guard 검사 코어</text>
+  <text x="43" y="252" fill="#125a65" font-size="16" font-weight="700" font-family="Arial, sans-serif">0  진입·승인  <tspan fill="#6c7980" font-size="13">S0</tspan></text>
+  <text x="43" y="284" fill="#125a65" font-size="16" font-weight="700" font-family="Arial, sans-serif">1  공급 경로  <tspan fill="#6c7980" font-size="13">S1 · 로컬만</tspan></text>
+  <text x="43" y="316" fill="#125a65" font-size="16" font-weight="700" font-family="Arial, sans-serif">2  등록 검사  <tspan fill="#6c7980" font-size="13">M2/M3/M5</tspan></text>
+  <text x="43" y="348" fill="#125a65" font-size="16" font-weight="700" font-family="Arial, sans-serif">3  응답 오염  <tspan fill="#6c7980" font-size="13">M4</tspan></text>
+  <text x="43" y="380" fill="#125a65" font-size="16" font-weight="700" font-family="Arial, sans-serif">4  호출 통제  <tspan fill="#6c7980" font-size="13">M4</tspan></text>
+  <path d="M195 416v29" stroke="#38c9bc" stroke-width="3" marker-end="url(#arrow)"/>
+  <rect x="22" y="456" width="346" height="58" rx="12" fill="#1d435d" stroke="#5f8ba2"/>
+  <text x="43" y="491" fill="#fff" font-size="19" font-weight="700" font-family="Arial, sans-serif">MCP 서버</text>
+  <text x="187" y="491" fill="#c8dce9" font-size="14" font-family="Arial, sans-serif">도구 정의 · 응답</text>
+  <text x="23" y="548" fill="#fff" font-size="14" font-family="Arial, sans-serif">로컬</text>
+  <text x="94" y="548" fill="#9de5db" font-size="15" font-weight="700" font-family="Arial, sans-serif">0 → 1 → 2 → 3 → 4</text>
+  <text x="23" y="579" fill="#fff" font-size="14" font-family="Arial, sans-serif">원격</text>
+  <text x="94" y="579" fill="#9de5db" font-size="15" font-weight="700" font-family="Arial, sans-serif">0 → 2 → 3 → 4</text>
+</svg>

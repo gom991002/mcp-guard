@@ -291,6 +291,37 @@ class ClientConfigTests(_ManifestFixture, unittest.TestCase):
         self.assertTrue(config.with_suffix(".json.bak").exists())
         self.assertEqual(rewrap(self.manifest, config, "claude-code"), [])
 
+    def test_rewrap_fixes_claude_code_project_scope_copies(self) -> None:
+        # `claude mcp add` without --scope writes projects[<path>].mcpServers in
+        # ~/.claude.json (Claude Code 2.1.319, checked 2026-11-10).
+        config = self.paths["manifest"].parent / ".claude.json"
+        unrelated = {"numStartups": 3, "projects": {}}
+        config.write_text(json.dumps({**unrelated, "projects": {
+            "C:/work/a": {"allowedTools": [], "mcpServers": {
+                "files": {"type": "stdio", "command": "npx", "args": ["-y", "server-files"]},
+                "files-copy": {"type": "stdio", "command": "npx", "args": ["-y", "server-files"]},
+                "gh-direct": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"},
+                "notes": {"type": "stdio", "command": "node", "args": ["notes.js"]}}},
+            "C:/work/b": {"mcpServers": {}},
+            "C:/work/c": {"hasTrustDialogAccepted": True},
+        }}))
+
+        changes = rewrap(self.manifest, config, "claude-code")
+        data = json.loads(config.read_text(encoding="utf-8"))
+        project = data["projects"]["C:/work/a"]["mcpServers"]
+
+        self.assertEqual(project["files"]["args"][0], str(WRAP_LAUNCHER))
+        self.assertEqual(project["files-copy"]["args"][0], str(WRAP_LAUNCHER))
+        self.assertNotIn("gh-direct", project)
+        self.assertEqual(project["notes"]["command"], "node")  # non-exclusive: the user's own server stays
+        self.assertNotIn("mcp-guard", project)  # guarded entries are not added to every project
+        self.assertEqual(data["projects"]["C:/work/b"]["mcpServers"], {})
+        self.assertEqual(data["projects"]["C:/work/c"], {"hasTrustDialogAccepted": True})
+        self.assertEqual(data["numStartups"], 3)
+        self.assertEqual(data["projects"]["C:/work/a"]["allowedTools"], [])
+        self.assertIn("rewrapped unguarded copy files-copy of files in project C:/work/a", changes)
+        self.assertEqual(rewrap(self.manifest, config, "claude-code"), [])
+
     def test_manifest_rejects_reserved_or_ambiguous_entries(self) -> None:
         for servers in ({"mcp-guard": {"guard": True, "url": "https://x"}},
                         {"x": {"guard": True, "url": "https://x", "command": "y"}},

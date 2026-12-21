@@ -55,6 +55,30 @@ class RemoteGatewayMvpTests(unittest.TestCase):
         self.assertNotIn("helper.risky", {tool["name"] for tool in tools})
         self.assertEqual(len(response.audit_events), 3)
 
+    def test_server_discover_describes_the_gateway_only(self) -> None:
+        # The probe Claude Code 2.1.319 sends first (captured 2026-11-10); without an
+        # answer it falls back to the removed initialize, which the edge rules reject.
+        response = self.gateway.handle(self._request("server/discover", {}), session_id="s-1")
+
+        self.assertEqual(response.status_code, 200)
+        result = response.body["result"]
+        self.assertEqual(result["resultType"], "complete")
+        self.assertEqual(result["supportedVersions"], [PROTOCOL_VERSION])
+        self.assertEqual(result["capabilities"], {"tools": {}})  # no listChanged, no prompts/resources
+        self.assertEqual(result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "mcp-guard")
+        self.assertNotIn("instructions", result)  # upstream text never reaches the model this way
+        self.assertEqual((result["ttlMs"], result["cacheScope"]), (0, "private"))
+        self.assertEqual(response.audit_events, ())
+
+    def test_server_discover_still_passes_the_edge_rules(self) -> None:
+        request = self._request("server/discover", {})
+        spoofed = GatewayRequest(method="POST", content_type="application/json", body=request.body,
+                                 headers={**request.headers, "Mcp-Method": "tools/list"})
+        response = self.gateway.handle(spoofed, session_id="s-1")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("S0_GATEWAY_HEADER_MISMATCH", response.edge_findings)
+
     def test_tools_call_rechecks_policy_before_stub_upstream_call(self) -> None:
         response = self.gateway.handle(
             self._request(

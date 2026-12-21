@@ -45,6 +45,9 @@ class UpstreamServer:
     transport: str = "streamable_http"
     url: str = ""
     source: str = "gateway"
+    # Optional official MCP Registry identity, checked at gateway start (stage 1).
+    registry_name: str = ""
+    registry_version: str = ""
 
     def find_tool(self, tool_name: str) -> ToolDefinition | None:
         for tool in self.tools:

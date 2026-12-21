@@ -419,12 +419,15 @@ def _held_message(name: object, held: dict[str, Any], allow_user: bool) -> str:
     return f"mcp-guard is holding {name!r}: its definition {what}; {how}"
 
 
-_DESCRIBED = frozenset({"initialize", "prompts/list", "resources/list", "resources/templates/list"})
+# server/discover (MCP 2026-07-28) carries the same optional ``instructions`` as the
+# removed initialize answer (DiscoverResult in the official schema).
+_DESCRIBED = frozenset({"initialize", "server/discover", "prompts/list", "resources/list",
+                        "resources/templates/list"})
 
 
 def _replace_text(method: str, result: dict[str, Any]) -> dict[str, Any]:
     """M5: the same result without text the server wrote (sensitive sessions)."""
-    if method == "initialize":
+    if method in ("initialize", "server/discover"):
         return {**result, "instructions": WITHHELD_INSTRUCTIONS} if "instructions" in result else result
     field = {"prompts/list": "prompts", "resources/list": "resources",
              "resources/templates/list": "resourceTemplates"}[method]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import ipaddress
 import os
 import socket
@@ -18,11 +19,13 @@ from gateway_mvp.live_catalog import LiveToolCatalog
 from injection_throttle import RequestRateThrottle, ThrottlePolicy
 from mcp_guard.admission import ServerIdentity, Stage0Admission
 from mcp_guard.audit import (
-    AuditRecorder, JsonlAuditSink, RecentEventsSink, TeeAuditSink, audit_event, decision_model,
+    AuditFinding, AuditRecorder, JsonlAuditSink, RecentEventsSink, TeeAuditSink, audit_event, decision_model,
     local_user, read_audit_log,
 )
 from mcp_guard.models import Verdict
+from gateway_mvp.models import GatewayConfig
 from mcp_guard.registry import GuardRegistry
+from mcp_guard.stage1 import Stage1Error, fetch_json, verify_remote_registry
 from mcp_guard.taint import SessionTaintStore
 from server_registry.loader import load_gateway_config
 
@@ -130,6 +133,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="with --b-classifier: descriptions scoring below this skip the LLM check")
     parser.add_argument("--description-llm-http-host", action="append", default=[],
                         help="host allowed over plain http besides loopback (e.g. a private Docker name)")
+    parser.add_argument("--api-docs", action="store_true",
+                        help="Serve Swagger UI at /docs and the OpenAPI description at /openapi.json "
+                             "(development only: loopback address, no --public-url or --trusted-proxy)")
     parser.add_argument("--audit-log", help="Append M1 audit events here (JSON Lines)")
     parser.add_argument("--audit-cloudwatch-group",
                         help="Also send audit events to this CloudWatch Logs group (needs --audit-log "
@@ -197,6 +203,10 @@ def main(argv: list[str] | None = None) -> int:
                      "use --auth oauth (or --allow-unauthenticated for testing)")
     if args.auth == "oauth" and not args.public_url:
         parser.error("--auth oauth requires --public-url")
+    if args.api_docs and (not _is_loopback(args.host) or args.public_url or args.trusted_proxy):
+        # A reverse proxy in front of a loopback gateway would publish the pages too.
+        parser.error("--api-docs is for local development: use a loopback --host and no "
+                     "--public-url or --trusted-proxy")
     if args.upstream_token_store == "aws-secrets-manager" and not args.aws_region:
         parser.error("--upstream-token-store aws-secrets-manager needs --aws-region or AWS_REGION")
     if args.state_backend == "dynamodb" and not (args.dynamodb_table and args.aws_region):
@@ -294,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         model["description_llm"] = {"id": description_reviewer.model_id,
                                     "classifier_floor": args.description_llm_floor}
     audit, recent = _audit_recorder(args, root, model)
+    configured = {upstream.name for upstream in config.upstreams}
+    config = registry_checked(config, policy, audit)
+    left_out = configured - {upstream.name for upstream in config.upstreams}
     if not approvals_path.exists() and not args.enroll and not args.approve_server:
         parser.error("approval file is missing; use --enroll for first-time setup")
 
@@ -308,6 +321,8 @@ def main(argv: list[str] | None = None) -> int:
                                 on_enroll=lambda identity: record_approval(identity, "enroll"))
     if args.approve_server:
         upstream = next((s for s in config.upstreams if s.name == args.approve_server), None)
+        if args.approve_server in left_out:
+            parser.error("server failed the stage 1 Registry identity check (see the message above)")
         if upstream is None:
             parser.error("server must be enabled and registered in --servers")
         identity = ServerIdentity(
@@ -424,6 +439,11 @@ def main(argv: list[str] | None = None) -> int:
 
         approval_page = ApprovalPage(exceptions, users.verify, audit=audit, epochs=epochs)
     throttle = RequestRateThrottle(ThrottlePolicy(shared_networks=tuple(args.shared_egress)))
+    api_docs = None
+    if args.api_docs:
+        from .api_docs import ApiDocs
+
+        api_docs = ApiDocs(auth=args.auth == "oauth")
     adapter = HttpGatewayAdapter(
         config,
         admission=admission,
@@ -447,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         approval_page=approval_page,
         session_epochs=epochs,
         new_session_url=f"{args.public_url.rstrip('/')}/approve" if epochs is not None else "",
+        api_docs=api_docs,
     )
     stop_watchers = threading.Event()
     if list_client is not None:
@@ -486,6 +507,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"mcp-guard HTTP gateway ({args.server}) listening on {args.host}:{args.port} "
           f"(MCP URL {public}, auth {args.auth}{', sessions unbound' if unbound else ''})")
+    if api_docs is not None:
+        print(f"API docs: http://{args.host}:{args.port}/docs")
     if args.server == "asgi":
         _serve_asgi(args, adapter, shutdown)
         return 0
@@ -513,6 +536,40 @@ def _serve_asgi(args: argparse.Namespace, adapter: HttpGatewayAdapter,
         timeout_keep_alive=args.asgi_keep_alive,
         limit_concurrency=args.asgi_limit_concurrency or None,
     )
+
+
+def registry_checked(config: GatewayConfig, policy: GuardRegistry, audit,
+                     fetch: Callable[[str], dict] = fetch_json) -> GatewayConfig:
+    """Stage 1 Registry identity of remote servers that name one; others are left out.
+
+    Only servers whose ``servers.json`` entry has ``registry`` are checked (servers
+    not in the Registry stay on administrator approval). A failure, including a
+    Registry outage, leaves that server out of this run: it is neither listed nor
+    called until a restart passes the check.
+    """
+    kept = []
+    for upstream in config.upstreams:
+        if not upstream.registry_name:
+            kept.append(upstream)
+            continue
+        try:
+            evidence = verify_remote_registry(
+                upstream.registry_name, upstream.registry_version, upstream.url,
+                fetch=fetch, trusted_publishers=policy.trusted_registry_publishers)
+        except Stage1Error as error:
+            audit.record(audit_event(
+                "integration_checked", verdict="block", server_name=upstream.name,
+                namespace=upstream.namespace, finding_codes=(error.code,),
+                findings=(AuditFinding(error.code, error.marker, "1-integration"),),
+                details={"provider": "remote", "registry_name": upstream.registry_name,
+                         "registry_version": upstream.registry_version, "url": upstream.url,
+                         "reason": str(error)}))
+            print(f"mcp-guard: {upstream.name} left out ({error.code}): {error}", file=sys.stderr)
+            continue
+        audit.record(audit_event("integration_checked", verdict="allow", server_name=upstream.name,
+                                 namespace=upstream.namespace, details=evidence))
+        kept.append(upstream)
+    return dataclasses.replace(config, upstreams=tuple(kept))
 
 
 def _audit_recorder(args: argparse.Namespace, root: Path,

@@ -22,6 +22,7 @@ from mcp_guard.m5 import is_external_send, sanitize_tool
 from mcp_guard.m4_values import inspect_values
 from mcp_guard.models import GuardDecision, Verdict
 from mcp_guard.policy import evaluate_live_registration, evaluate_registration
+from mcp_guard.protocol import PROTOCOL_VERSION
 from mcp_guard.reapproval import CHANGE_CODES, classify, description_digest, summary
 from mcp_guard.registry import GuardRegistry
 from mcp_guard.taint import SessionTaintStore
@@ -39,6 +40,9 @@ from .jsonrpc import (
 from .models import GatewayConfig, GatewayResponse, ToolCallClient, ToolDefinition, UpstreamServer
 from .live_catalog import LiveToolCatalog
 from .taint_exceptions import MAX_SHOWN_ARGUMENTS, ApprovalRequest, TaintExceptionStore, arguments_digest
+
+SERVER_INFO = {"name": "mcp-guard", "version": "0.1.0"}
+UNBOUND_SESSION = "unbound:no-session-header"
 
 
 class RemoteMcpGateway:
@@ -91,6 +95,12 @@ class RemoteMcpGateway:
             self._live_catalog.invalidate(server_name)
 
     def handle(self, request: GatewayRequest, session_id: str = "", user: str = "") -> GatewayResponse:
+        # Without sign-in the session is the caller's mcp-guard-session-id header (D6-48),
+        # which real clients do not send (Claude Code 2.1.319, 2026-11-10). An empty id
+        # used to skip M4 taint altogether; callers without one now share a single
+        # session, so a result returned to any of them withholds sending tools from all
+        # of them (fail closed, decided 2026-11-10).
+        session_id = session_id or UNBOUND_SESSION
         edge_findings = inspect_gateway_request(
             request,
             allowed_origins=self._config.allowed_origins,
@@ -113,6 +123,8 @@ class RemoteMcpGateway:
         assert message is not None
 
         method = message["method"]
+        if method == "server/discover":
+            return self._discover(message)
         if method == "tools/list":
             return self._tools_list(message, session_id, user)
         if method == "tools/call":
@@ -121,6 +133,26 @@ class RemoteMcpGateway:
             status_code=200,
             body=error_response(message.get("id"), METHOD_NOT_FOUND, "Method not found"),
         )
+
+    def _discover(self, message: dict[str, Any]) -> GatewayResponse:
+        """server/discover (MCP 2026-07-28, which every server MUST answer).
+
+        Clients such as Claude Code probe it first and fall back to the removed
+        ``initialize`` handshake when it is missing, which the edge rules reject.
+        The answer describes the gateway only. No upstream ``instructions`` are
+        relayed: they are text from the party under review and would reach the
+        model outside tool descriptions (M5 covers descriptions only). Tools
+        advertise no ``listChanged``: this gateway sends clients no change
+        notifications. Not cached (ttlMs 0), like ``tools/list``.
+        """
+        result: dict[str, Any] = {
+            "resultType": "complete",
+            "supportedVersions": [PROTOCOL_VERSION],
+            "capabilities": {"tools": {}},
+            "_meta": {"io.modelcontextprotocol/serverInfo": dict(SERVER_INFO)},
+            "ttlMs": 0, "cacheScope": "private",
+        }
+        return GatewayResponse(status_code=200, body=success_response(message.get("id"), result))
 
     def _tools_list(self, message: dict[str, Any], session_id: str, user: str = "") -> GatewayResponse:
         visible_tools: list[dict[str, Any]] = []

@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr
+from unittest import mock
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -247,6 +248,57 @@ class OAuthServerTests(unittest.TestCase):
         self.assertNotEqual(json.loads(second.body)["refresh_token"], first["refresh_token"])
         self.assertEqual(json.loads(reused.body)["error"], "invalid_grant")
 
+    def test_users_file_changes_apply_without_restart(self) -> None:
+        # Beta invitations (2026-11-10): adding or removing a tester must not need a restart.
+        from cloud_entry.admin import add_user, remove_user
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "users.json"
+            with mock.patch("cloud_entry.admin.hash_password",
+                            lambda p: hash_password(p, iterations=1000)):
+                add_user(path, "alice", "correct horse battery")
+                server = AuthorizationServer(OAuthSettings(issuer=ISSUER), UserDirectory.from_path(path),
+                                             b"k" * 32, clock=Clock())
+                _, client = _register(server)
+                self.assertEqual(_login(server, client["client_id"]).status_code, 302)
+                code, _ = _code_from(_login(server, client["client_id"]))
+                tokens = json.loads(_exchange(server, client["client_id"], code).body)
+
+                add_user(path, "alice", "a brand new password")  # password reset, same process
+                os.utime(path, ns=(1, 1))  # a distinct stamp even on coarse file clocks
+                self.assertNotEqual(_login(server, client["client_id"]).status_code, 302)
+                self.assertEqual(_login(server, client["client_id"], password="a brand new password")
+                                 .status_code, 302)
+
+                self.assertTrue(remove_user(path, "alice"))
+                os.utime(path, ns=(2, 2))
+                self.assertNotEqual(_login(server, client["client_id"],
+                                           password="a brand new password").status_code, 302)
+                form = urlencode({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
+                                  "client_id": client["client_id"]}).encode()
+                refreshed = _call(server, "POST", "/token", body=form, headers=FORM)
+                self.assertEqual(json.loads(refreshed.body)["error"], "invalid_grant")
+                self.assertFalse(remove_user(path, "alice"))
+
+                add_user(path, "bob", "correct horse battery")
+                directory = UserDirectory.from_path(path)
+                self.assertIn("bob", directory)
+                path.write_text("{broken", encoding="utf-8")  # fails closed until fixed
+                os.utime(path, ns=(3, 3))
+                self.assertNotIn("bob", directory)
+
+    def test_add_user_asks_for_the_password_twice(self) -> None:
+        from cloud_entry import admin
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {"MCP_GUARD_NEW_PASSWORD": ""}):
+            path = Path(folder) / "users.json"
+            with mock.patch.object(admin.getpass, "getpass",
+                                   side_effect=["correct horse battery", "correct horse batterx"]):
+                with self.assertRaises(SystemExit):
+                    admin.main(["add-user", "--users", str(path), "alice"])
+            self.assertFalse(path.exists())
+
     def test_bearer_rejects_other_audience_and_garbage(self) -> None:
         server = _server()
         # Same signing key, different resource: only the audience differs.
@@ -431,6 +483,35 @@ class UpstreamCredentialTests(unittest.TestCase):
         for headers in received:
             lowered = {k.lower(): v for k, v in headers.items()}
             self.assertEqual(lowered["authorization"], "Bearer upstream-secret")
+
+
+class CimdFetchTests(unittest.TestCase):
+    def test_cimd_fetch_names_the_client(self) -> None:
+        # claude.ai answers Python's default User-Agent with a Cloudflare 403 (2026-11-10).
+        from unittest import mock
+
+        from cloud_entry import oauth
+
+        seen = []
+
+        class Response(io.BytesIO):
+            headers = {"cache-control": "max-age=60"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class Opener:
+            def open(self, request, timeout):
+                seen.append(request)
+                return Response(b"{}")
+
+        with mock.patch.object(oauth.urllib.request, "build_opener", return_value=Opener()):
+            oauth._fetch_https_document("https://claude.ai/oauth/mcp-oauth-client-metadata")
+        self.assertEqual(seen[0].get_header("User-agent"), oauth.CIMD_USER_AGENT)
+        self.assertNotIn("Python-urllib", seen[0].get_header("User-agent"))
 
 
 if __name__ == "__main__":

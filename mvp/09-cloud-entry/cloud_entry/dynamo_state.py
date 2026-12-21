@@ -15,7 +15,8 @@ Failures fail closed. If the table cannot be read, a session counts as tainted
 (its sending tools are blocked); a taint that cannot be written is kept in
 this process and retried on the next mark. The standard library signs the
 calls (SigV4, as for Secrets Manager); this was tested against a fake
-DynamoDB only, not against AWS.
+DynamoDB and, on 2026-11-10, against DynamoDB Local 3.3.2 with two gateway
+processes, not against the AWS service.
 """
 
 from __future__ import annotations

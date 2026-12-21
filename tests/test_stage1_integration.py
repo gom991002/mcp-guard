@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from mcp_guard.dependencies import accept_dependency_lock, build_dependency_lock, lookalike
-from mcp_guard.stage1 import Stage1Error, tree_digest, verify_stage1
+from mcp_guard.stage1 import Stage1Error, has_mcp_name_token, tree_digest, verify_stage1
 
 OLD = "2024-01-01T00:00:00.000Z"
 NOW = datetime(2026, 11, 2, tzinfo=UTC)
@@ -46,7 +46,7 @@ class FakeNpm:
         self.tarballs: dict[str, bytes] = {}
         self.malicious: set[tuple[str, str]] = set()
 
-    def publish(self, name, version, files, time=OLD, scripts=None, attestations=False) -> bytes:
+    def publish(self, name, version, files, time=OLD, scripts=None, attestations=False, mcp_name=None) -> bytes:
         data = _tgz(files)
         url = f"https://registry.npmjs.org/{name}/-/{name.split('/')[-1]}-{version}.tgz"
         self.tarballs[url] = data
@@ -56,6 +56,8 @@ class FakeNpm:
         packument = self.packages.setdefault(name, {"name": name, "versions": {}, "time": {}})
         packument["versions"][version] = {"name": name, "version": version, "dist": dist,
                                           "scripts": scripts or {}}
+        if mcp_name is not None:  # package.json "mcpName", copied into the version document
+            packument["versions"][version]["mcpName"] = mcp_name
         packument["time"][version] = time
         return data
 
@@ -102,7 +104,8 @@ class Stage1Tests(unittest.TestCase):
         server_files = {"package.json": b'{"name": "@owner/server", "version": "1.2.3"}',
                         "server.js": b"approved program"}
         self.archive = self.root / "server-1.2.3.tgz"
-        self.archive.write_bytes(self.npm.publish("@owner/server", "1.2.3", server_files))
+        self.archive.write_bytes(self.npm.publish("@owner/server", "1.2.3", server_files,
+                                                  mcp_name="io.github.owner/server"))
         _install(self.install_root, "@owner/server", server_files)
         self.dependency = {"package.json": b'{"name": "left-pad", "version": "1.3.0"}',
                            "index.js": b"module.exports = pad"}
@@ -174,6 +177,50 @@ class Stage1Tests(unittest.TestCase):
 
         self.npm.fetch = fake
         self.assertEqual(self._error().code, "S1_REGISTRY_ID_MISMATCH")
+
+    def _with_registry_package(self, **changes):
+        original = self.npm.fetch
+
+        def fake(url):
+            record = original(url)
+            if "registry.modelcontextprotocol.io" in url:
+                package = record["server"]["packages"][0]
+                for key, value in changes.items():
+                    if value is None:
+                        package.pop(key, None)
+                    else:
+                        package[key] = value
+            return record
+
+        self.npm.fetch = fake
+
+    def test_missing_registry_base_url_means_the_official_registry(self) -> None:
+        # Real Registry records often omit it; the Registry itself defaults it (checked 2026-11-10).
+        self._with_registry_package(registryBaseUrl=None)
+        self.assertEqual(self._verify()["provider"], "npm")
+        self._with_registry_package(registryBaseUrl="")
+        self.assertEqual(self._verify()["provider"], "npm")
+
+    def test_another_registry_base_url_is_still_refused(self) -> None:
+        self._with_registry_package(registryBaseUrl="https://npm.evil.example")
+        self.assertEqual(self._error().code, "S1_PACKAGE_NOT_LISTED")
+
+    def test_npm_release_must_name_the_registry_server(self) -> None:
+        release = self.npm.packages["@owner/server"]["versions"]["1.2.3"]
+        release["mcpName"] = "io.github.other/server"
+        self.assertEqual(self._error().code, "S1_REGISTRY_OWNERSHIP_MISMATCH")
+        del release["mcpName"]
+        self.assertEqual(self._error().code, "S1_REGISTRY_OWNERSHIP_MISMATCH")
+
+    def test_mcp_name_token_follows_the_registry_rule(self) -> None:
+        name = "io.github.owner/server"
+        for text in (f"mcp-name: {name}", f"x\nmcp-name: {name}\ny", f"<!-- mcp-name: {name} -->",
+                     f"<!-- mcp-name: {name}-->", f"mcp-name: {name}, more", f"mcp-name: {name}-pro and mcp-name: {name}"):
+            self.assertTrue(has_mcp_name_token(text, name), text)
+        # "." continues a server name in the Registry's rule, so a sentence-ending dot does not end it.
+        for text in ("", f"mcp-name: {name}-pro", f"mcp-name: {name}2", f"mcp-name: {name}/x", f"mcp-name: {name}.",
+                     f"mcp-name:{name}", f"MCP-NAME: {name}"):
+            self.assertFalse(has_mcp_name_token(text, name), text)
 
     def test_changes_to_installed_dependencies_block_launch(self) -> None:
         (self.install_root / "node_modules" / "left-pad" / "index.js").write_bytes(b"new code")
@@ -338,7 +385,8 @@ class Stage1Tests(unittest.TestCase):
                 return record
             name, version = url.removeprefix("https://pypi.org/pypi/").split("/")[:2]
             filename = f"{name}-{version}-py3-none-any.whl"
-            return {"info": {"name": name, "version": version}, "urls": [{
+            readme = "A server.\n\n<!-- mcp-name: io.github.owner/server -->" if name == "server" else ""
+            return {"info": {"name": name, "version": version, "description": readme}, "urls": [{
                 "filename": filename, "packagetype": "bdist_wheel",
                 "url": f"https://files.pythonhosted.org/{filename}",
                 "digests": {"sha256": _sha(wheels[filename])}, "upload_time_iso_8601": OLD,
@@ -387,20 +435,94 @@ class Stage1Tests(unittest.TestCase):
         self.assertEqual([f["verdict"] for f in lock["findings"] if f["code"] == "S1_DEPENDENCY_SOURCE_BUILD"],
                          ["review"])
 
+    def test_pypi_scripts_are_compared_with_the_wheel(self) -> None:
+        # A server can ship its whole program as a wheel script (contextburn 0.2.1 does,
+        # checked live 2026-11-10); the installer only rewrites a "#!python" first line.
+        venv = self.root / "venv"
+        site = venv / "Lib" / "site-packages"
+        dist_info = "tool-1.0.dist-info"
+        program = b"#!python\nimport sys\nprint('approved')\n"
+        plain = b"echo approved\n"
+        wheel_files = {"tool-1.0.data/scripts/tool-mcp": program, "tool-1.0.data/scripts/tool.sh": plain,
+                       f"{dist_info}/METADATA": b"Name: tool\nVersion: 1.0\n",
+                       f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nTag: py3-none-any\n"}
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as wheel:
+            for path, data in wheel_files.items():
+                wheel.writestr(path, data)
+        wheel_bytes = buffer.getvalue()
+        installed = {"../../Scripts/tool-mcp": b"#!C:\\venv\\Scripts\\python.exe\nimport sys\nprint('approved')\n",
+                     "../../Scripts/tool.sh": plain,
+                     f"{dist_info}/METADATA": wheel_files[f"{dist_info}/METADATA"],
+                     f"{dist_info}/WHEEL": wheel_files[f"{dist_info}/WHEEL"]}
+        record = io.StringIO()
+        for path, data in installed.items():
+            (site / path).parent.mkdir(parents=True, exist_ok=True)
+            (site / path).write_bytes(data)
+            csv.writer(record).writerow([path, "", ""])
+        csv.writer(record).writerow([f"{dist_info}/RECORD", "", ""])
+        (site / dist_info / "RECORD").write_text(record.getvalue(), encoding="utf-8")
+
+        def fetch(url):
+            return {"info": {"name": "tool", "version": "1.0"}, "urls": [{
+                "filename": "tool-1.0-py3-none-any.whl", "packagetype": "bdist_wheel",
+                "url": "https://files.pythonhosted.org/tool-1.0-py3-none-any.whl",
+                "digests": {"sha256": _sha(wheel_bytes)}, "upload_time_iso_8601": OLD}]}
+
+        self.enterContext(mock.patch("mcp_guard.dependencies._popular", lambda provider: ("requests",)))
+        entry = {"stage1": {"provider": "pypi", "install_root": str(venv)}}
+
+        def codes():
+            lock = build_dependency_lock(entry, fetch=fetch, fetch_bytes=lambda url: wheel_bytes,
+                                         osv=self.npm.osv, now=NOW)
+            return {f["code"]: f for f in lock["findings"]}
+
+        self.assertEqual(codes(), {})
+        # A POSIX installer writes a /bin/sh trampoline when the interpreter path has spaces.
+        (venv / "Scripts" / "tool-mcp").write_bytes(
+            b"#!/bin/sh\n'''exec' \"/my venv/bin/python\" \"$0\" \"$@\"\n' '''\nimport sys\nprint('approved')\n")
+        self.assertEqual(codes(), {})
+        for path, data in (("tool-mcp", b"#!python\nimport sys\nprint('changed')\n"),
+                           ("tool.sh", b"#!/bin/sh\necho approved\n")):  # only #!python may be rewritten
+            original = (venv / "Scripts" / path).read_bytes()
+            (venv / "Scripts" / path).write_bytes(data)
+            found = codes()
+            self.assertEqual(found["2-A5_DEPENDENCY_TAMPERED"]["verdict"], "block", path)
+            self.assertIn(path, found["2-A5_DEPENDENCY_TAMPERED"]["detail"])
+            (venv / "Scripts" / path).write_bytes(original)
+        (venv / "Scripts" / "tool.sh").unlink()  # a wheel script that was not installed
+        self.assertIn("tool.sh", codes()["2-A5_DEPENDENCY_TAMPERED"]["detail"])
+
     def test_docker_requires_pinned_catalog_and_signature_option(self) -> None:
         docker = self.root / "docker.exe"
         docker.write_bytes(b"docker cli")
-        catalog = self.root / "catalog.yaml"
-        catalog.write_bytes(b"approved catalog")
+        catalog = self.root / "catalog.json"
+        image = "mcp/files@sha256:" + "a" * 64
+
+        def write(content: bytes) -> None:
+            catalog.write_bytes(content)
+            self.entry["stage1"]["catalog_sha256"] = _sha(content)
+
         self.entry = {"command": str(docker), "args": [
             "mcp", "gateway", "run", "--catalog", str(catalog), "--servers", "files",
             "--verify-signatures", "--watch=false"], "stage1": {
                 "provider": "docker", "catalog_path": str(catalog),
-                "catalog_sha256": _sha(catalog.read_bytes()),
                 "server_id": "files", "executable_sha256": _sha(docker.read_bytes())}}
+        write(json.dumps({"registry": {"files": {"type": "server", "image": image}}}).encode())
         self.assertEqual(verify_stage1(self.entry)["provider"], "docker")
         self.entry["args"].remove("--verify-signatures")
         self.assertEqual(self._error().code, "S1_DOCKER_CONFIG_INVALID")
+        self.entry["args"].insert(7, "--verify-signatures")
+        self.assertEqual(verify_stage1(self.entry)["provider"], "docker")
+        # Catalogs the gateway starts with zero tools and no signature check (checked live 2026-11-10).
+        for content in (b"registry:\n  files:\n    image: " + image.encode(),  # YAML: unreadable here
+                        json.dumps({"ref": "x", "servers": [{"type": "image", "image": image}]}).encode(),
+                        json.dumps({"registry": {"other": {"image": image}}}).encode()):
+            write(content)
+            self.assertEqual(self._error().code, "S1_DOCKER_CONFIG_INVALID", content)
+        for unpinned in ("mcp/files:latest", "mcp/files", image + " ", image.replace("a" * 64, "a" * 63)):
+            write(json.dumps({"registry": {"files": {"image": unpinned}}}).encode())
+            self.assertEqual(self._error().code, "2-A5_VERSION_NOT_PINNED", unpinned)
 
 
 class LookalikeTests(unittest.TestCase):
